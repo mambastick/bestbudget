@@ -113,6 +113,13 @@
       "when": 1793890406020,
       "tag": "0015_loan_terms_and_holidays",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1797624666477,
+      "tag": "0016_ai_chat_auto_apply",
+      "breakpoints": true
     }
   ]
 }

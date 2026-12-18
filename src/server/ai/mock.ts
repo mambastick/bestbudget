@@ -173,8 +173,30 @@ export function mockModel(): LanguageModel {
         "status" in proposed.output.value &&
         proposed.output.value.status === "unchanged"
       const searchDone = outputs.some((o) => o.type === "tool-result" && o.toolName === "search_transactions")
+      const wantsOperation = latestUser.includes("Synthetic tire repair")
+      let operationApplied = false
       let call: { toolName: string; input: string } | undefined
-      if (!wantsBudgets && hasSearch && !searchDone)
+      if (wantsOperation) {
+        const current = options.prompt.slice(options.prompt.findLastIndex((message) => message.role === "user") + 1)
+          .flatMap((message) => message.role === "tool" ? message.content : [])
+        const categories = current.find((part) => part.type === "tool-result" && part.toolName === "list_categories")
+        const operation = current.find((part) => part.type === "tool-result" && part.toolName === "propose_operation")
+        if (!categories) call = { toolName: "list_categories", input: "{}" }
+        else if (!operation) {
+          const result = categories.type === "tool-result" && categories.output.type === "json" ? categories.output.value : []
+          const category = (result as { id: string; kind: string }[]).find((item) => item.kind === "expense")
+          const instructions = options.prompt.find((message) => message.role === "system")?.content
+          const date = typeof instructions === "string" ? instructions.match(/Today=(\d{4}-\d{2}-\d{2})/)?.[1] : undefined
+          call = { toolName: "propose_operation", input: JSON.stringify({
+            title: "Synthetic tire repair", type: "expense",
+            amount: Number(latestUser.match(/(?:2800|3100)/)?.[0] ?? 3000) * 100,
+            currency: "RUB", date, categoryId: category?.id, status: "posted",
+          }) }
+        } else if (operation.type === "tool-result" && operation.output.type === "json") {
+          const result = operation.output.value
+          operationApplied = Boolean(result && typeof result === "object" && "status" in result && result.status === "applied")
+        }
+      } else if (!wantsBudgets && hasSearch && !searchDone)
         call = { toolName: "search_transactions", input: JSON.stringify({ query: "", from: "2026-01-01", to: "2026-12-31" }) }
       else if (!wantsBudgets) call = undefined
       else if (!categoryResult) call = { toolName: "list_categories", input: "{}" }
@@ -222,7 +244,8 @@ export function mockModel(): LanguageModel {
                   {
                     type: "text-delta" as const,
                     id: "text",
-                    delta: interview ? interview.text : unchanged
+                    delta: interview ? interview.text : operationApplied ? (english ? "Transaction recorded." : "Операция добавлена.") :
+                      wantsOperation ? (english ? "Review the transaction below." : "Проверьте операцию в карточке ниже.") : unchanged
                       ? english
                         ? "The current budgets already match. No changes are needed."
                         : "Текущие лимиты уже совпадают. Изменения не нужны."

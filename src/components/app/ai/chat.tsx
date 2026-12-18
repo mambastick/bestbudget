@@ -6,14 +6,14 @@ import { useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useS
 import { useRouter } from "next/navigation"
 import { useTranslations } from "next-intl"
 import { useReducedMotion } from "motion/react"
-import { Sparkles, Plus, Send, Square, Trash2, MessagesSquare, MessageSquare, MoreHorizontal, ArrowDown, Pencil, TriangleAlert, Download } from "lucide-react"
-import { createAiConversationAction, deleteAiConversationAction } from "@/app/actions/ai"
+import { Sparkles, Plus, Send, Square, Trash2, MessagesSquare, MessageSquare, MoreHorizontal, ArrowDown, Pencil, TriangleAlert, Download, ChevronDown, ShieldCheck, Zap } from "lucide-react"
+import { createAiConversationAction, deleteAiConversationAction, setAiChatAutoApplyAction } from "@/app/actions/ai"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { EmptyState } from "@/components/app/empty-state"
 import { ConfirmDialog } from "@/components/app/confirm-dialog"
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { SidebarTrigger } from "@/components/ui/sidebar"
 import { LinkButton } from "@/components/app/link-button"
 import { useAction } from "@/hooks/use-action"
@@ -32,6 +32,7 @@ const ENTER_ANIMATION = "animate-in fade-in-0 slide-in-from-bottom-2 duration-30
 export function AiChat({
   id,
   kind,
+  autoApply,
   initialMessages,
   conversations,
   proposals,
@@ -41,6 +42,7 @@ export function AiChat({
 }: {
   id?: string
   kind?: "chat" | "onboarding" | "review"
+  autoApply: boolean
   initialMessages: UIMessage[]
   conversations: { id: string; title: string; kind: "chat" | "onboarding" | "review"; version: number }[]
   proposals: ProposalView[]
@@ -70,7 +72,9 @@ export function AiChat({
     () =>
       new DefaultChatTransport({
         api: "/api/ai/chat",
-        prepareSendMessagesRequest: ({ messages }) => ({ body: { id, message: messages.findLast((m) => m.role === "user") } }),
+        prepareSendMessagesRequest: ({ messages, body }) => ({
+          body: { id, autoApply: body?.autoApply === true, message: messages.findLast((m) => m.role === "user") },
+        }),
       }),
     [id],
   )
@@ -265,6 +269,44 @@ export function AiChat({
             </SheetContent>
           </Sheet>
         </header>
+        {id && kind === "chat" ? (
+          <div className="flex shrink-0 items-center justify-end gap-2 border-b px-3 py-1.5">
+            <span className="text-xs text-muted-foreground" id="ai-edit-mode">{t("editMode.label")}</span>
+            <DropdownMenu animated={false}>
+              <DropdownMenuTrigger
+                render={<Button
+                  size="sm"
+                  variant={autoApply ? "secondary" : "ghost"}
+                  aria-describedby="ai-edit-mode"
+                  disabled={!hydrated || pending || (busy && !autoApply)}
+                />}
+              >
+                {autoApply ? <Zap aria-hidden /> : <ShieldCheck aria-hidden />}
+                {t(autoApply ? "editMode.automatic" : "editMode.confirm")}
+                <ChevronDown aria-hidden className="size-3" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuRadioGroup value={autoApply ? "automatic" : "confirm"} onValueChange={(mode) => {
+                  const enabled = mode === "automatic"
+                  if (enabled !== autoApply) run(() => setAiChatAutoApplyAction({ id, enabled }))
+                }}>
+                  <DropdownMenuRadioItem value="confirm">
+                    <div>
+                      <div>{t("editMode.confirm")}</div>
+                      <div className="text-xs text-muted-foreground">{t("editMode.confirmHint")}</div>
+                    </div>
+                  </DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="automatic" disabled={busy && !autoApply}>
+                    <div>
+                      <div>{t("editMode.automatic")}</div>
+                      <div className="text-xs text-muted-foreground">{t("editMode.automaticHint")}</div>
+                    </div>
+                  </DropdownMenuRadioItem>
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        ) : null}
         {kind === "onboarding" ? (
           <div className="shrink-0 space-y-2 border-b p-3" data-testid="ai-interview-progress">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
@@ -467,7 +509,7 @@ export function AiChat({
           className="shrink-0 border-t bg-card p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
           onSubmit={(e) => {
             e.preventDefault()
-            if (!hydrated || restricted || !input.trim() || busy) return
+            if (!hydrated || restricted || !input.trim() || busy || pending) return
             if (!id) {
               run(createAiConversationAction, {
                 onSuccess: (data) => {
@@ -479,7 +521,7 @@ export function AiChat({
               return
             }
             scrollToLatest()
-            void sendMessage({ text: input })
+            void sendMessage({ text: input }, { body: { autoApply } })
             setInput("")
           }}
         >

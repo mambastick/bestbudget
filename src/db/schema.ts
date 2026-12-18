@@ -868,6 +868,7 @@ export const aiConversations = pgTable("ai_conversations", {
   customTitle: text("custom_title"),
   version: integer("version").notNull().default(1),
   kind: text("kind", { enum: ["chat", "onboarding", "review"] }).notNull().default("chat"),
+  autoApply: boolean("auto_apply").notNull().default(false),
   dataLevel: text("data_level", { enum: ["aggregates", "detailed"] }).notNull(),
   consentFingerprint: text("consent_fingerprint").notNull(),
   busyUntil: timestamp("busy_until", { withTimezone: true }),
@@ -905,6 +906,7 @@ export const aiProposals = pgTable("ai_proposals", {
   items: jsonb("items").$type<ProposalItem[]>().notNull(),
   appliedBy: uuid("applied_by").references(() => users.id, { onDelete: "cascade" }),
   appliedAt: timestamp("applied_at", { withTimezone: true }),
+  autoApplied: boolean("auto_applied").notNull().default(false),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   createdAt: createdAt(),
 }, (t) => [

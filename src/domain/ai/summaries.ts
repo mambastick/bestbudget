@@ -57,6 +57,22 @@ const renderers: Record<string, SummaryRenderer> = {
   "budget.set": ({ item, t, money }) => ({ primary: t("budget_set", { name: item.label, amount: money("amount") }) }),
   "budget.planned": ({ t, text, money }) => ({ primary: t("budget_planned", { name: text("categoryName"), amount: money("amount") }) }),
   "category.create": ({ item, t, text }) => ({ primary: t("category_create", { name: text("name", item.label) }) }),
+  "transaction.create": ({ item, t, text, money, account, date }) => ({
+    primary: t("transaction_create", {
+      type: text("type"),
+      title: text("title", item.label),
+      amount: money("amount"),
+    }),
+    secondary: join(
+      date("date"),
+      t("transaction_status", { status: text("status") }),
+      t("transaction_account", { type: text("type"), account: account("accountId") }),
+      text("type") === "transfer"
+        ? t("transfer_destination", { amount: money("toAmount"), account: account("toAccountId") })
+        : text("categoryId") ? t("transaction_category", { category: item.label }) : undefined,
+      text("description"),
+    ),
+  }),
   "account.create": ({ item, t, text, money }) => ({
     primary: t("account_create", { name: text("name", item.label), amount: money("openingBalance") }),
     secondary:

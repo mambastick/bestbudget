@@ -21,7 +21,7 @@ export default async function AssistantPage({ searchParams }: { searchParams: Pr
   const conversation = id ? await getConversation(ctx, id) : null
   const [conversations, messages, proposals, accounts, categories] = await Promise.all([
     listConversations(ctx),
-    id ? conversationMessages(ctx, id) : [],
+    id ? conversationMessages(ctx, id, true) : [],
     id ? listProposals(ctx, id) : [],
     listAccounts(ctx, { includeArchived: true }),
     listCategories(ctx, { includeArchived: true }),
@@ -36,14 +36,16 @@ export default async function AssistantPage({ searchParams }: { searchParams: Pr
         key={id ?? "new"}
         id={id}
         kind={conversation?.kind}
+        autoApply={conversation?.autoApply ?? false}
         initialMessages={messages}
         conversations={conversations}
-        proposals={proposals.map(({ id, messageId, title, status, items, expiresAt }) => ({
+        proposals={proposals.map(({ id, messageId, title, status, items, expiresAt, autoApplied }) => ({
           id,
           messageId,
           title,
           status,
           items,
+          autoApplied,
           expired: expiresAt <= new Date(),
         }))}
         role={ctx.role}

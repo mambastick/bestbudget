@@ -10,6 +10,12 @@ export const PROPOSAL_MONEY_FIELDS = new Set([
   "toAmount",
   "minAmount",
   "maxAmount",
+  "principal",
+  "balance",
+  "trackingBalance",
+  "nextPayment",
+  "paymentAmount",
+  "futureInterest",
 ])
 type CurrencyFields = Pick<
   ProposalItem,

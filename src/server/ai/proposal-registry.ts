@@ -9,6 +9,7 @@ import type { Permission } from "@/domain/permissions"
 import type { HouseholdCtx } from "@/server/context"
 import { conflict, notFound } from "@/server/errors"
 import { todayIn } from "@/lib/dates"
+import { CURRENCY_CODES } from "@/lib/currencies"
 import { budgetInput, setBudget } from "@/server/services/budgets"
 import { accountInput, categoryInput, createAccount, createCategory, setCategoryArchived, updateCategory } from "@/server/services/catalog"
 import {
@@ -25,7 +26,8 @@ import {
 import { categoryRuleInput, saveCategoryRule } from "@/server/services/imports"
 import { createRules, ruleInput, ruleUpdateInput, stopRule, updateRule } from "@/server/services/recurring"
 import { namedBudgetInput, namedRuleInput, createNamedRule, setNamedBudget, plannedCategorySnapshot } from "@/server/services/budget-plan"
-import { isoDate, updateTransaction } from "@/server/services/transactions"
+import { loanEditChangesInput, loanUpdateInput, previewLoanEdit, updateLoan } from "@/server/services/loans"
+import { createTransaction, isoDate, normalizeOperation, transactionInput, updateTransaction } from "@/server/services/transactions"
 
 export type Snapshot = Record<string, unknown> | null
 export interface ProposalHandler {
@@ -151,6 +153,16 @@ registerProposal("category.rename", categoryInput.omit({ kind: true }).extend(id
     return { href: "/settings?tab=categories", entityId: input.id }
   },
 })
+const categoryEditFields = categoryInput.omit({ kind: true })
+registerProposal("category.update", idInput.extend({ changes: categoryEditFields.partial() }), {
+  permission: "catalog.manage",
+  snapshot: versioned(categories),
+  after: (_ctx, input) => input.changes,
+  apply: async (ctx, input, before) => {
+    await updateCategory(ctx, input.id, categoryEditFields.parse({ ...before, ...input.changes }))
+    return { href: "/settings?tab=categories", entityId: input.id }
+  },
+})
 registerProposal("category.archive", idInput, {
   permission: "catalog.manage",
   snapshot: versioned(categories),
@@ -238,6 +250,57 @@ registerProposal("goal.automate", automationInput.extend(idInput.shape), {
       throw conflict()
     await automateGoal(ctx, input.id, input)
     return { href: `/goals/${input.id}`, entityId: input.id }
+  },
+})
+const loanEditProposalInput = idInput.extend({ changes: loanEditChangesInput })
+registerProposal("loan.update", loanEditProposalInput, {
+  permission: "loans.manage",
+  async snapshot(ctx, input, lock) {
+    const edit = await previewLoanEdit(ctx, input.id, input.changes, lock)
+    return {
+      ...edit.current,
+      id: input.id,
+      version: edit.version,
+      currency: edit.currency,
+      update: edit.input,
+      preview: { ...edit.preview, currency: edit.currency },
+      references: await referenceSnapshot(ctx, [
+        { accountId: edit.liabilityAccountId },
+        { accountId: edit.current.paymentAccountId },
+        { accountId: edit.input.paymentAccountId },
+      ], lock),
+    }
+  },
+  after: (_ctx, _input, before) => before!.preview as Record<string, unknown>,
+  apply: async (ctx, input, before) => {
+    const version = z.number().int().positive().parse(before?.version)
+    await updateLoan(ctx, input.id, version, loanUpdateInput.parse(before?.update))
+    return { href: `/loans/${input.id}`, entityId: input.id }
+  },
+})
+export const operationProposalInput = transactionInput.extend({
+  title: z.string().trim().min(1).max(120),
+  currency: z.enum(CURRENCY_CODES),
+})
+registerProposal("transaction.create", operationProposalInput, {
+  operation: "create",
+  permission: "finance.write",
+  async snapshot(ctx, input, lock) {
+    const references = await referenceSnapshot(ctx, [input], lock)
+    const { accounts, categories: referencedCategories } = z.object({
+      accounts: z.array(z.object({ id: z.uuid(), currency: z.string() })),
+      categories: z.array(z.object({ archivedAt: z.string().nullable() })),
+    }).parse(references)
+    if (accounts.find((account) => account.id === input.accountId)?.currency !== input.currency)
+      throw new AppError("ai.operationCurrency")
+    if (referencedCategories.some((category) => category.archivedAt)) throw notFound("category.notFound")
+    const operation = await normalizeOperation(getDb(), ctx, input, { locale: ctx.locale })
+    return { references, preview: { ...operation, date: input.date, status: input.status, currency: input.currency } }
+  },
+  after: (_ctx, _input, before) => before!.preview as Record<string, unknown>,
+  apply: async (ctx, input) => {
+    const row = await createTransaction(ctx, input, getDb(), ctx.locale)
+    return { href: `/transactions?from=${row.date}&to=${row.date}&status=${row.status}`, entityId: row.id }
   },
 })
 registerProposal("transaction.recategorize", idInput.extend({ categoryId: z.uuid() }), {

@@ -10,6 +10,7 @@ import { aiConversations, aiHouseholdSettings, aiMessages, aiUsage, households, 
 import { AI_RESERVATION_GRACE_MS, AI_TURN_BUSY_MS, AI_TURN_RESERVATION } from "@/domain/ai/types"
 import type { HouseholdCtx } from "@/server/context"
 import { AppError, conflict, notFound } from "@/server/errors"
+import { audit } from "@/server/audit"
 import { requireAi } from "./access"
 import { fingerprint } from "./config"
 
@@ -69,7 +70,7 @@ export async function getConversation(ctx: HouseholdCtx, id: string) {
   if (!row) throw notFound()
   return row
 }
-export async function conversationMessages(ctx: HouseholdCtx, id: string): Promise<UIMessage[]> {
+export async function conversationMessages(ctx: HouseholdCtx, id: string, includeEmpty = false): Promise<UIMessage[]> {
   await getConversation(ctx, id)
   return (
     await getDb()
@@ -77,7 +78,7 @@ export async function conversationMessages(ctx: HouseholdCtx, id: string): Promi
       .from(aiMessages)
       .where(and(eq(aiMessages.householdId, ctx.householdId), eq(aiMessages.conversationId, id)))
       .orderBy(asc(aiMessages.createdAt), asc(aiMessages.id))
-  ).filter((message) => message.parts.length)
+  ).filter((message) => includeEmpty || message.parts.length)
 }
 export async function deleteConversation(ctx: HouseholdCtx, id: string) {
   const conversation = await getConversation(ctx, id)
@@ -105,6 +106,7 @@ export async function monthlyUsage() {
 }
 export const turnInput = z.object({
   id: z.uuid(),
+  autoApply: z.boolean().optional(),
   message: z.object({
     id: z.uuid(),
     role: z.literal("user"),
@@ -211,6 +213,7 @@ export async function beginTurn(ctx: HouseholdCtx, raw: z.input<typeof turnInput
       return {
         config,
         kind: conversation.kind,
+        autoApply: Boolean(input.autoApply && conversation.kind === "chat" && conversation.autoApply && !existing),
         dataLevel: view.dataLevel,
         messageId,
         usageId: usage!.id,
@@ -289,4 +292,29 @@ export async function renameConversation(ctx: HouseholdCtx, raw: z.input<typeof 
     )
     .returning({ id: aiConversations.id })
   if (!rows.length) throw conflict()
+}
+
+export async function setConversationAutoApply(ctx: HouseholdCtx, raw: { id: string; enabled: boolean }) {
+  const { id, enabled } = z.object({ id: z.uuid(), enabled: z.boolean() }).parse(raw)
+  await requireAi(ctx)
+  await getDb().transaction(async (db) => {
+    const [conversation] = await db.select().from(aiConversations).where(and(
+      eq(aiConversations.id, id),
+      eq(aiConversations.householdId, ctx.householdId),
+      eq(aiConversations.userId, ctx.userId),
+      eq(aiConversations.kind, "chat"),
+    )).for("update")
+    if (!conversation) throw notFound()
+    if (conversation.autoApply === enabled) return
+    if (enabled && conversation.busyUntil && conversation.busyUntil > new Date()) throw new AppError("ai.busy")
+    await db.update(aiConversations).set({ autoApply: enabled }).where(eq(aiConversations.id, id))
+    await audit({
+      action: "ai.conversation.auto_apply",
+      entityType: "ai_conversation",
+      entityId: id,
+      actorId: ctx.userId,
+      householdId: ctx.householdId,
+      meta: { enabled },
+    }, db)
+  })
 }

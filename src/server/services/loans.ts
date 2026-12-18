@@ -10,10 +10,13 @@ import {
   LoanCalculationError,
   loanSnapshot,
   loanTermsAt,
+  nextPaymentOn,
   termForPayment,
   toLoanEventInput,
+  type LoanEventInput,
   type LoanPayment,
   type LoanScheduleRow,
+  type LoanTermsSnapshot,
 } from "@/domain/loan"
 import { addDays, todayIn } from "@/lib/dates"
 import { audit } from "../audit"
@@ -621,6 +624,7 @@ async function recordChange(
     .where(and(eq(loanEvents.householdId, loan.householdId), eq(loanEvents.id, eventId)))
 }
 
+const loanUpdateTermsInput = termsInput.extend({ trackingDate: isoDate.optional(), trackingBalance: amount.optional() })
 export const loanUpdateInput = z.object({
   name: z.string().trim().min(1, "validation.titleRequired").max(60),
   lender: z.string().trim().min(1, "validation.lender").max(120),
@@ -628,9 +632,166 @@ export const loanUpdateInput = z.object({
   principal: amount,
   startDate: isoDate,
   paymentAccountId: z.uuid(),
-  terms: termsInput.extend({ trackingDate: isoDate.optional(), trackingBalance: amount.optional() }).nullable().optional(),
+  terms: loanUpdateTermsInput.nullable().optional(),
 })
 export type LoanUpdate = z.input<typeof loanUpdateInput>
+export const loanEditChangesInput = loanUpdateInput.omit({ terms: true }).partial().extend({
+  terms: loanUpdateTermsInput.partial().optional(),
+})
+
+async function prepareLoanUpdate(
+  tx: DbOrTx,
+  ctx: HouseholdCtx,
+  loan: Loan,
+  data: Awaited<ReturnType<typeof ledger>>,
+  input: LoanUpdate,
+  today: string,
+) {
+  if (loan.status !== "active") throw new AppError("loan.closed")
+  const hasHistory = hasLoanHistory(data)
+  const trackingDate = input.terms?.trackingDate ?? loan.trackingDate
+  const trackingBalance = input.terms?.trackingBalance ?? loan.trackingBalance
+  if (hasHistory && (trackingDate !== loan.trackingDate || trackingBalance !== loan.trackingBalance))
+    throw new AppError("loan.trackingLocked")
+  if (trackingDate > today) throw new AppError("loan.futureTracking")
+  if (input.principal < trackingBalance) throw new AppError("loan.principalBelowBalance")
+  if (input.startDate > trackingDate) throw new AppError("loan.startAfterTracking")
+  const paymentAccountChanged = input.paymentAccountId !== loan.paymentAccountId
+  if (paymentAccountChanged) {
+    const accounts = await tx
+      .select()
+      .from(financialAccounts)
+      .where(
+        and(
+          eq(financialAccounts.householdId, ctx.householdId),
+          or(eq(financialAccounts.id, input.paymentAccountId), eq(financialAccounts.id, loan.accountId)),
+        ),
+      )
+    const next = accounts.find((a) => a.id === input.paymentAccountId)
+    const liability = accounts.find((a) => a.id === loan.accountId)
+    if (!next || next.archivedAt || next.kind === "loan") throw new AppError("loan.activePaymentAccount")
+    if (next.currency !== liability!.currency) throw new AppError("loan.paymentAccountCurrency")
+  }
+  const details = {
+    lender: input.lender,
+    kind: input.kind,
+    principal: input.principal,
+    startDate: input.startDate,
+    paymentAccountId: input.paymentAccountId,
+  }
+  const rewritten =
+    input.terms && !hasHistory
+      ? {
+          trackingDate,
+          trackingBalance,
+          annualRate: input.terms.annualRate,
+          firstPaymentDate: input.terms.nextPaymentDate,
+          paymentDay: input.terms.paymentDay,
+          termMonths: input.terms.termMonths,
+          paymentAmount: input.terms.paymentAmount ?? null,
+          scheduleType: input.terms.scheduleType,
+          interestMethod: input.terms.interestMethod,
+        }
+      : {}
+  const candidateLoan = { ...loan, ...details, ...rewritten }
+  const boundary = loanEditBoundary(loan.trackingDate, data.events.map(toLoanEventInput), data.posted, today)
+  // Every plan needs the new account or the rewritten terms; a correction only replaces what comes after it.
+  const earliest = trackingDate < loan.trackingDate ? trackingDate : loan.trackingDate
+  const regenerateFrom = paymentAccountChanged || !hasHistory ? earliest : addDays(boundary, 1)
+  let correction: { values: z.infer<typeof termsInput>; onBoundary?: LoanEvent; events: LoanEventInput[] } | null = null
+  if (input.terms && hasHistory) {
+    if (data.rows.some((r) => r.status === "planned" && r.version > 1 && r.loanDueDate! > boundary))
+      throw new AppError("loan.unpostedManualPayments")
+    const values = {
+      annualRate: input.terms.annualRate,
+      nextPaymentDate: input.terms.nextPaymentDate,
+      paymentDay: input.terms.paymentDay,
+      termMonths: input.terms.termMonths,
+      paymentAmount: input.terms.paymentAmount ?? null,
+      scheduleType: input.terms.scheduleType,
+      interestMethod: input.terms.interestMethod,
+    }
+    const onBoundary = data.events.find((e) => e.date === boundary && (e.type === "correction" || e.type === "restructuring"))
+    // A second edit from the same point restates that change instead of stacking another one on it.
+    const others = onBoundary ? data.events.filter((e) => e.id !== onBoundary.id) : data.events
+    const candidate = { ...values, type: "correction" as const, date: boundary, balance: onBoundary?.balance }
+    const events = [...others.map(toLoanEventInput), candidate]
+    checkedCalculation(() => calculateLoanSchedule(candidateLoan, events, data.posted))
+    correction = { values, onBoundary, events }
+  } else if (input.terms || paymentAccountChanged) {
+    schedule(candidateLoan, data.events, data.posted)
+  }
+  return { details, rewritten, paymentAccountChanged, hasHistory, trackingBalance, trackingDate, boundary, regenerateFrom, candidateLoan, correction }
+}
+
+/** Resolve a partial edit using the same current terms and validations that will apply on confirmation. */
+export async function previewLoanEdit(
+  ctx: HouseholdCtx,
+  id: string,
+  changes: z.input<typeof loanEditChangesInput>,
+  lock: boolean,
+) {
+  assertCan(ctx, "loans.manage")
+  const db = getDb()
+  const loan = await owned(db, ctx, id, lock)
+  const [data, [account]] = await Promise.all([
+    ledger(db, loan),
+    db.select({ name: financialAccounts.name, currency: financialAccounts.currency }).from(financialAccounts)
+      .where(and(eq(financialAccounts.householdId, ctx.householdId), eq(financialAccounts.id, loan.accountId))),
+  ])
+  const today = todayIn(ctx.timezone)
+  const events = data.events.map(toLoanEventInput)
+  const boundary = loanEditBoundary(loan.trackingDate, events, data.posted, today)
+  const current = {
+    name: account!.name, lender: loan.lender, kind: loan.kind, principal: loan.principal,
+    startDate: loan.startDate, paymentAccountId: loan.paymentAccountId,
+  }
+  const { terms: termChanges, ...detailChanges } = loanEditChangesInput.parse(changes)
+  const changedTerms = termChanges && Object.keys(termChanges).length > 0
+  const currentPreview = changedTerms ? checkedCalculation(() => loanSnapshot(loan, events, data.posted, boundary)) : null
+  const persistedTerms = loanTermsAt(loan, events, boundary)
+  const hasHistory = hasLoanHistory(data)
+  const currentTermMonths = hasHistory ? Math.max(1, currentPreview?.remainingPayments ?? 0) : loan.termMonths
+  const paymentDay = termChanges?.paymentDay ?? persistedTerms.paymentDay
+  const scheduleType = termChanges?.scheduleType ?? persistedTerms.scheduleType
+  const gridStart = hasHistory ? boundary : termChanges?.trackingDate ?? loan.trackingDate
+  const input = loanUpdateInput.parse({
+    ...current, ...detailChanges,
+    terms: changedTerms ? {
+      ...persistedTerms,
+      termMonths: currentTermMonths,
+      ...termChanges,
+      nextPaymentDate: termChanges.nextPaymentDate ?? (paymentDay !== persistedTerms.paymentDay
+        ? nextPaymentOn(gridStart, paymentDay)
+        : (hasHistory ? currentPreview!.nextPaymentDate : loan.firstPaymentDate) ?? nextPaymentOn(gridStart, paymentDay)),
+      paymentAmount: scheduleType === "differentiated" ? null
+        : termChanges.paymentAmount === undefined ? persistedTerms.paymentAmount : termChanges.paymentAmount,
+    } : null,
+  })
+  const plan = await prepareLoanUpdate(db, ctx, loan, data, input, today)
+  const nextPreview = changedTerms ? checkedCalculation(() => loanSnapshot(
+    plan.candidateLoan, plan.correction?.events ?? events, data.posted, plan.correction ? boundary : plan.trackingDate,
+  )) : null
+  const describeTerms = (snapshot: LoanTermsSnapshot | null, trackingDate: string, trackingBalance: number) =>
+    snapshot ? { ...snapshot, annualRate: Number(snapshot.annualRate), trackingDate, trackingBalance } : {}
+  return {
+    version: loan.version,
+    liabilityAccountId: loan.accountId,
+    currency: account!.currency,
+    current: {
+      ...current,
+      ...describeTerms(currentPreview, loan.trackingDate, loan.trackingBalance),
+      ...(input.terms ? { paymentAmount: persistedTerms.paymentAmount, termMonths: currentTermMonths } : {}),
+    },
+    preview: {
+      name: input.name,
+      ...plan.details,
+      ...describeTerms(nextPreview, plan.trackingDate, plan.trackingBalance),
+      ...(input.terms ? { paymentAmount: input.terms.paymentAmount, termMonths: input.terms.termMonths } : {}),
+    },
+    input,
+  }
+}
 
 /**
  * Without history, new terms rewrite the loan as if entered correctly from the start. Once a payment or event exists,
@@ -644,97 +805,33 @@ export async function updateLoan(ctx: HouseholdCtx, id: string, version: number,
   return getDb().transaction(async (tx) => {
     const loan = await owned(tx, ctx, id, true)
     if (loan.version !== version) throw conflict()
-    if (loan.status !== "active") throw new AppError("loan.closed")
     const data = await ledger(tx, loan)
-    const hasHistory = hasLoanHistory(data)
-    const trackingDate = input.terms?.trackingDate ?? loan.trackingDate
-    const trackingBalance = input.terms?.trackingBalance ?? loan.trackingBalance
-    if (hasHistory && (trackingDate !== loan.trackingDate || trackingBalance !== loan.trackingBalance))
-      throw new AppError("loan.trackingLocked")
-    if (trackingDate > today) throw new AppError("loan.futureTracking")
-    if (input.principal < trackingBalance) throw new AppError("loan.principalBelowBalance")
-    if (input.startDate > trackingDate) throw new AppError("loan.startAfterTracking")
-    const paymentAccountChanged = input.paymentAccountId !== loan.paymentAccountId
-    if (paymentAccountChanged) {
-      const accounts = await tx
-        .select()
-        .from(financialAccounts)
-        .where(
-          and(
-            eq(financialAccounts.householdId, ctx.householdId),
-            or(eq(financialAccounts.id, input.paymentAccountId), eq(financialAccounts.id, loan.accountId)),
-          ),
-        )
-      const next = accounts.find((a) => a.id === input.paymentAccountId)
-      const liability = accounts.find((a) => a.id === loan.accountId)
-      if (!next || next.archivedAt || next.kind === "loan") throw new AppError("loan.activePaymentAccount")
-      if (next.currency !== liability!.currency) throw new AppError("loan.paymentAccountCurrency")
-    }
+    const plan = await prepareLoanUpdate(tx, ctx, loan, data, input, today)
     await tx
       .update(financialAccounts)
-      .set({ name: input.name, ...(input.terms && !hasHistory ? { openingBalance: -trackingBalance } : {}) })
+      .set({ name: input.name, ...(input.terms && !plan.hasHistory ? { openingBalance: -plan.trackingBalance } : {}) })
       .where(and(eq(financialAccounts.householdId, ctx.householdId), eq(financialAccounts.id, loan.accountId)))
-    const details = {
-      lender: input.lender,
-      kind: input.kind,
-      principal: input.principal,
-      startDate: input.startDate,
-      paymentAccountId: input.paymentAccountId,
-    }
-    const rewritten =
-      input.terms && !hasHistory
-        ? {
-            trackingDate,
-            trackingBalance,
-            annualRate: input.terms.annualRate,
-            firstPaymentDate: input.terms.nextPaymentDate,
-            paymentDay: input.terms.paymentDay,
-            termMonths: input.terms.termMonths,
-            paymentAmount: input.terms.paymentAmount ?? null,
-            scheduleType: input.terms.scheduleType,
-            interestMethod: input.terms.interestMethod,
-          }
-        : {}
     const [updated] = await tx
       .update(loans)
-      .set({ ...details, ...rewritten, version: loan.version + 1 })
+      .set({ ...plan.details, ...plan.rewritten, version: loan.version + 1 })
       .where(and(eq(loans.householdId, ctx.householdId), eq(loans.id, id)))
       .returning()
-    const boundary = loanEditBoundary(loan.trackingDate, data.events.map(toLoanEventInput), data.posted, today)
-    // Every plan needs the new account or the rewritten terms; a correction only replaces what comes after it.
-    const earliest = trackingDate < loan.trackingDate ? trackingDate : loan.trackingDate
-    const regenerateFrom = paymentAccountChanged || !hasHistory ? earliest : addDays(boundary, 1)
-    if (input.terms && hasHistory) {
-      if (data.rows.some((r) => r.status === "planned" && r.version > 1 && r.loanDueDate! > boundary))
-        throw new AppError("loan.unpostedManualPayments")
-      const correction = {
-        annualRate: input.terms.annualRate,
-        nextPaymentDate: input.terms.nextPaymentDate,
-        paymentDay: input.terms.paymentDay,
-        termMonths: input.terms.termMonths,
-        paymentAmount: input.terms.paymentAmount ?? null,
-        scheduleType: input.terms.scheduleType,
-        interestMethod: input.terms.interestMethod,
-      }
-      const onBoundary = data.events.find((e) => e.date === boundary && (e.type === "correction" || e.type === "restructuring"))
-      // A second edit from the same point restates that change instead of stacking another one on it.
-      const others = onBoundary ? data.events.filter((e) => e.id !== onBoundary.id) : data.events
-      const candidate = { ...correction, type: "correction" as const, date: boundary, balance: onBoundary?.balance }
-      checkedCalculation(() => calculateLoanSchedule(updated!, [...others.map(toLoanEventInput), candidate], data.posted))
-      const before = onBoundary?.terms?.before ?? changeSnapshot(updated!, data, { type: "correction", date: boundary })
+    if (plan.correction) {
+      const { values, onBoundary } = plan.correction
+      const before = onBoundary?.terms?.before ?? changeSnapshot(updated!, data, { type: "correction", date: plan.boundary })
       const [event] = onBoundary
         ? await tx
             .update(loanEvents)
-            .set(correction)
+            .set(values)
             .where(and(eq(loanEvents.householdId, ctx.householdId), eq(loanEvents.id, onBoundary.id)))
             .returning()
         : await tx
             .insert(loanEvents)
-            .values({ ...correction, type: "correction", date: boundary, loanId: id, householdId: ctx.householdId, createdBy: ctx.userId })
+            .values({ ...values, type: "correction", date: plan.boundary, loanId: id, householdId: ctx.householdId, createdBy: ctx.userId })
             .returning()
-      await regenerate(tx, updated!, regenerateFrom, today, ctx.locale)
-      await recordChange(tx, updated!, event!.id, { type: "correction", date: boundary }, before)
-    } else if (input.terms || paymentAccountChanged) await regenerate(tx, updated!, regenerateFrom, today, ctx.locale)
+      await regenerate(tx, updated!, plan.regenerateFrom, today, ctx.locale)
+      await recordChange(tx, updated!, event!.id, { type: "correction", date: plan.boundary }, before)
+    } else if (input.terms || plan.paymentAccountChanged) await regenerate(tx, updated!, plan.regenerateFrom, today, ctx.locale)
     await audit(
       {
         action: "loan.update",
@@ -742,7 +839,7 @@ export async function updateLoan(ctx: HouseholdCtx, id: string, version: number,
         entityId: id,
         householdId: ctx.householdId,
         actorId: ctx.userId,
-        meta: { name: input.name, ...details, terms: input.terms ?? null },
+        meta: { name: input.name, ...plan.details, terms: input.terms ?? null },
       },
       tx,
     )
