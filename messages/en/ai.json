@@ -304,6 +304,7 @@
     "badge": "Budget interview"
   },
   "renameChat": "Rename conversation",
+  "downloadChat": "Download conversation (JSONL)",
   "conversationTitle": "Conversation title",
   "saveTitle": "Save title",
   "resetTitle": "Restore automatic title",

@@ -2,6 +2,7 @@ import { getTranslations } from "next-intl/server"
 import type { Metadata } from "next"
 import { notFound } from "next/navigation"
 import { LoanDetail } from "@/components/app/loans/loan-detail"
+import { AuthorBadge } from "@/components/app/author-badge"
 import { PageHeader } from "@/components/app/page-header"
 import { can } from "@/domain/permissions"
 import { todayIn } from "@/lib/dates"
@@ -25,7 +26,7 @@ export default async function LoanPage({ params }: { params: Promise<{ id: strin
   })
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6">
-      <PageHeader title={data.name} description={t("page.detailDescription")} />
+      <PageHeader title={data.name} description={t("page.detailDescription")} actions={<AuthorBadge author={data.author} label />} />
       <LoanDetail data={data} today={today} canManage={can(ctx.role, "loans.manage")} />
     </div>
   )

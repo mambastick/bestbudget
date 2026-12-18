@@ -12,6 +12,7 @@ import type { OperationRow } from "@/components/app/operations/types"
 import { Segmented } from "@/components/app/segmented"
 import { Button } from "@/components/ui/button"
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { AuthorBadge } from "@/components/app/author-badge"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { useAction } from "@/hooks/use-action"
 import { formatMoney, minorToInput, parseMoney } from "@/lib/money"
@@ -57,6 +58,7 @@ export function LoanConfirmForm({ row, onClose }: { row: OperationRow; onClose: 
           })}
         </DialogDescription>
       </DialogHeader>
+      {row.author ? <div><AuthorBadge author={row.author} label /></div> : null}
       <Field>
         <FieldLabel htmlFor="loan-confirm-amount">{t("confirm.actualAmount")}</FieldLabel>
         <MoneyInput id="loan-confirm-amount" currency={currency} value={amount} onChange={setAmount} />

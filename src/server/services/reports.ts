@@ -1,7 +1,7 @@
 import "server-only"
 import { and, eq, isNotNull, inArray, gte } from "drizzle-orm"
 import { getDb } from "@/db"
-import { categories, transactions } from "@/db/schema"
+import { categories, loans, recurringRules, transactions, users } from "@/db/schema"
 import { occurrencesBetween } from "@/domain/recurrence"
 import type { RuleInput } from "./recurring"
 import { ruleInput } from "./recurring"
@@ -176,7 +176,7 @@ export async function expenseByCategory(ctx: HouseholdCtx, from: IsoDate, to: Is
 }
 
 export type CalendarItem = Pick<TransactionRow,
-  "description" | "occurrenceDate" | "categoryId" | "accountId" | "toAccountId" | "id" | "type" | "status" | "amount" | "currency" | "toAmount" | "toCurrency" | "title" | "date" | "categoryIcon" | "categoryColor" | "categoryName" | "accountName" | "toAccountName" | "authorName" | "recurringRuleId" | "version" | "loanId" | "loanPart" | "loanPrincipal" | "loanInterest"
+  "description" | "occurrenceDate" | "categoryId" | "accountId" | "toAccountId" | "id" | "type" | "status" | "amount" | "currency" | "toAmount" | "toCurrency" | "title" | "date" | "categoryIcon" | "categoryColor" | "categoryName" | "accountName" | "toAccountName" | "author" | "recurringRuleId" | "version" | "loanId" | "loanPart" | "loanPrincipal" | "loanInterest"
 > & { virtual: boolean; key: string }
 
 type ProjectedOccurrence = Awaited<ReturnType<typeof project>>["virtual"][number]
@@ -217,9 +217,22 @@ export async function getCalendarMonth(ctx: HouseholdCtx, month: IsoDate, locale
     getDb().select().from(categories).where(eq(categories.householdId, ctx.householdId)),
   ])
   const catMap = new Map(cats.map((c) => [c.id, c]))
+  const virtual = displayVirtualPayments(proj.virtual).filter((v) => v.date >= from && v.date <= to)
+  const ruleIds = [...new Set(virtual.flatMap((v) => !v.loanId && v.ruleId ? [v.ruleId] : []))]
+  const loanIds = [...new Set(virtual.flatMap((v) => v.loanId ? [v.loanId] : []))]
+  const author = { id: users.id, name: users.name }
+  const [ruleAuthors, loanAuthors] = await Promise.all([
+    ruleIds.length ? getDb().select({ id: recurringRules.id, author }).from(recurringRules)
+      .leftJoin(users, eq(users.id, recurringRules.createdBy))
+      .where(and(eq(recurringRules.householdId, ctx.householdId), inArray(recurringRules.id, ruleIds))) : [],
+    loanIds.length ? getDb().select({ id: loans.id, author }).from(loans)
+      .leftJoin(users, eq(users.id, loans.createdBy))
+      .where(and(eq(loans.householdId, ctx.householdId), inArray(loans.id, loanIds))) : [],
+  ])
+  const authors = new Map([...ruleAuthors, ...loanAuthors].map((row) => [row.id, row.author]))
   const items: CalendarItem[] = [
     ...rows.map((r) => ({ ...r, virtual: false, key: r.id })),
-    ...displayVirtualPayments(proj.virtual).filter((v) => v.date >= from && v.date <= to).map((v) => ({
+    ...virtual.map((v) => ({
       id: "", key: `${v.loanId ?? v.ruleId}:${v.date}`, virtual: true, type: v.type, status: "planned" as const,
       loanId: v.loanId, loanPart: v.loanPart, loanPrincipal: v.loanPrincipal, loanInterest: v.loanInterest,
       amount: v.amount, currency: data.accountMap.get(v.accountId)!.currency, toAmount: v.toAmount,
@@ -228,7 +241,7 @@ export async function getCalendarMonth(ctx: HouseholdCtx, month: IsoDate, locale
       categoryId: v.categoryId, accountId: v.accountId, toAccountId: v.toAccountId, categoryIcon: catMap.get(v.categoryId ?? "")?.icon ?? null,
       categoryColor: catMap.get(v.categoryId ?? "")?.color ?? null, categoryName: catMap.get(v.categoryId ?? "")?.name ?? null,
       accountName: data.accountMap.get(v.accountId)!.name, toAccountName: v.toAccountId ? data.accountMap.get(v.toAccountId)!.name : null,
-      authorName: null, recurringRuleId: v.ruleId, version: 0,
+      author: authors.get(v.loanId ?? v.ruleId ?? "") ?? null, recurringRuleId: v.ruleId, version: 0,
     })),
   ]
   return { today, from, to, days: proj.days, items, warnings: [...data.fx.warnings] }

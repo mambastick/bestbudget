@@ -341,11 +341,13 @@ export async function getLoan(ctx: HouseholdCtx, id: string) {
   assertCan(ctx, "finance.read")
   const db = getDb()
   const loan = await owned(db, ctx, id)
-  const data = await ledger(db, loan)
-  const [account] = await db
-    .select()
-    .from(financialAccounts)
-    .where(and(eq(financialAccounts.householdId, ctx.householdId), eq(financialAccounts.id, loan.accountId)))
+  const [data, [account]] = await Promise.all([
+    ledger(db, loan),
+    db.select({ name: financialAccounts.name, currency: financialAccounts.currency, author: { id: users.id, name: users.name } })
+      .from(financialAccounts)
+      .leftJoin(users, loan.createdBy ? eq(users.id, loan.createdBy) : sql`false`)
+      .where(and(eq(financialAccounts.householdId, ctx.householdId), eq(financialAccounts.id, loan.accountId))),
+  ])
   const today = todayIn(ctx.timezone)
   const debt = ledgerDebt(loan, data, today)
   const remaining = loanRemaining(loan, data, today)
@@ -366,6 +368,7 @@ export async function getLoan(ctx: HouseholdCtx, id: string) {
     loan,
     name: account!.name,
     currency: account!.currency,
+    author: account!.author,
     events: data.events,
     posted: data.posted,
     rows,

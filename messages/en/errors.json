@@ -325,7 +325,7 @@
     "monthlyLimit": "Monthly token limit reached or insufficient allowance for a request.",
     "rateLimit": "Too many requests. Retry in a minute.",
     "busy": "A response is still being prepared. Wait for it to finish.",
-    "contextLimit": "This conversation is too large. Start a new one.",
+    "contextLimit": "This request has too much context. Narrow your question or split it into several messages.",
     "providerError": "The provider did not respond. Retry your request.",
     "reviewDailyLimit": "This household has already used two manual reviews today. Try again tomorrow in the household time zone."
   }

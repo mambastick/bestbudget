@@ -4,6 +4,7 @@ import { useTranslations, useLocale } from "next-intl"
 import { createContext, useCallback, useContext, useMemo, useState } from "react"
 import { useRouter } from "next/navigation"
 import { LoanConfirmForm } from "@/components/app/loans/loan-confirm-form"
+import { AuthorBadge } from "@/components/app/author-badge"
 import { materializeLoanPaymentAction } from "@/app/actions/loans"
 import { toast } from "sonner"
 import { confirmTransactionAction, getRuleAction, materializeOccurrenceAction } from "@/app/actions/finance"
@@ -39,6 +40,7 @@ export function useOperations() {
 
 function toRow(r: OperationRow): OperationRow {
   return {
+    author: r.author,
     loanId: r.loanId, loanPrincipal: r.loanPrincipal, loanInterest: r.loanInterest, loanPart: r.loanPart,
     id: r.id,
     type: r.type,
@@ -154,6 +156,7 @@ function ConfirmForm({ row, onClose }: { row: OperationRow; onClose: () => void 
           {t("confirmHint", { title: row.title, amount: formatMoney(row.amount, currency, { locale }) })}
         </DialogDescription>
       </DialogHeader>
+      {row.author ? <div><AuthorBadge author={row.author} label /></div> : null}
       <Field>
         <FieldLabel htmlFor="confirm-amount">{t("actualAmount")}</FieldLabel>
         <MoneyInput currency={currency} id="confirm-amount" value={amount} onChange={setAmount} />
