@@ -6,6 +6,7 @@ import { AlertTriangle, Check, Plus } from "lucide-react"
 import { AnimatePresence, motion } from "motion/react"
 import { useState } from "react"
 import { getTransactionAction } from "@/app/actions/finance"
+import { AuthorBadge } from "@/components/app/author-badge"
 import { CategoryIcon } from "@/components/app/category-icon"
 import { Money } from "@/components/app/money"
 import { useCatalog } from "@/components/app/operations/catalog-context"
@@ -36,7 +37,6 @@ export interface CalendarEntry extends OperationRow {
   categoryName: string | null
   accountName: string
   toAccountName: string | null
-  authorName: string | null
 }
 
 const MAX_CHIPS = 3
@@ -272,7 +272,7 @@ function EventChip({ entry: e, overdue, onOpen }: { entry: CalendarEntry; overdu
     <button
       type="button"
       onClick={onOpen}
-      title={`${e.title}: ${sign}${formatMoneyShortWithCurrency(e.amount, e.currency, locale)}${planned ? t("plannedSuffix") : ""}`}
+      title={`${e.title}: ${sign}${formatMoneyShortWithCurrency(e.amount, e.currency, locale)}${planned ? t("plannedSuffix") : ""}${e.author ? ` · ${e.author.name}` : ""}`}
       className={cn(
         "flex min-w-0 flex-col rounded-[5px] border-l-[3px] px-1.5 py-0.5 text-left text-[11px] leading-tight transition-[filter] hover:brightness-95 dark:hover:brightness-125",
         planned && "border border-l-[3px] border-dashed",
@@ -284,11 +284,12 @@ function EventChip({ entry: e, overdue, onOpen }: { entry: CalendarEntry; overdu
         borderLeftColor: color,
       }}
     >
-      <span className={cn("truncate font-medium", planned && "text-foreground/80")}>{e.title}</span>
+      <span className={cn("min-w-0 truncate font-medium", planned && "text-foreground/80")}>{e.title}</span>
       <span className={cn("tabular truncate", e.type === "income" ? "text-income" : "text-foreground/70")}>
         {sign}
         {formatMoneyShortWithCurrency(e.amount, e.currency, locale)}
       </span>
+      <AuthorBadge author={e.author} />
     </button>
   )
 }
@@ -365,9 +366,10 @@ function EntryRow({ entry: e, today, showActual = false }: { entry: CalendarEntr
           <span className="block truncate text-xs text-muted-foreground">
             {e.loanId ? t("loanSplit", { principal: formatMoney(e.loanPrincipal ?? 0, e.currency, { locale }), interest: formatMoney(e.loanInterest ?? 0, e.currency, { locale }) }) : e.virtual
               ? t("scheduled")
-              : [e.type === "transfer" ? `${e.accountName} → ${e.toAccountName}` : e.categoryName, e.authorName].filter(Boolean).join(" · ")}
+              : e.type === "transfer" ? `${e.accountName} → ${e.toAccountName}` : e.categoryName}
             {overdue ? t("overdueSuffix") : ""}
           </span>
+          <AuthorBadge author={e.author} />
         </span>
       </button>
       <Money

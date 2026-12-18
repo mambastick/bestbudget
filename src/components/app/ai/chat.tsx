@@ -6,7 +6,7 @@ import { useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useS
 import { useRouter } from "next/navigation"
 import { useTranslations } from "next-intl"
 import { useReducedMotion } from "motion/react"
-import { Sparkles, Plus, Send, Square, Trash2, MessagesSquare, MessageSquare, MoreHorizontal, ArrowDown, Pencil, TriangleAlert } from "lucide-react"
+import { Sparkles, Plus, Send, Square, Trash2, MessagesSquare, MessageSquare, MoreHorizontal, ArrowDown, Pencil, TriangleAlert, Download } from "lucide-react"
 import { createAiConversationAction, deleteAiConversationAction } from "@/app/actions/ai"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -189,6 +189,10 @@ export function AiChat({
                   <DropdownMenuItem onClick={() => setRename(c)}>
                     <Pencil />
                     {t("renameChat")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem render={<a href={`/api/ai/conversations/${c.id}/export`} download />}>
+                    <Download />
+                    {t("downloadChat")}
                   </DropdownMenuItem>
                   <DropdownMenuItem variant="destructive" onClick={() => setDeleteId(c.id)}>
                     <Trash2 />

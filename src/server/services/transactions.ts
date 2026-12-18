@@ -6,7 +6,7 @@ import { and, asc, count, desc, eq, gte, ilike, inArray, lte, or, sql, type SQL 
 import { alias } from "drizzle-orm/pg-core"
 import { z } from "zod"
 import { getDb, type DbOrTx } from "@/db"
-import { categories, financialAccounts, importRows, transactions, users, type Transaction } from "@/db/schema"
+import { categories, financialAccounts, importRows, recurringRules, transactions, users, type Transaction } from "@/db/schema"
 import { isIsoDate, type IsoDate } from "@/lib/dates"
 import { audit, diff } from "../audit"
 import { assertCan, type HouseholdCtx } from "../context"
@@ -296,6 +296,7 @@ export const PLANNED_PREVIEW_SIZE = 8
 
 const toAccounts = alias(financialAccounts, "to_accounts")
 const authors = alias(users, "authors")
+const creators = alias(users, "operation_creators")
 
 export const transactionListColumns = {
   loanId: transactions.loanId,
@@ -327,6 +328,7 @@ export const transactionListColumns = {
   accountName: financialAccounts.name,
   toAccountName: toAccounts.name,
   authorName: authors.name,
+  author: { id: creators.id, name: creators.name },
 }
 
 export type TransactionRow = Awaited<ReturnType<typeof listTransactions>>["rows"][number]
@@ -345,6 +347,12 @@ export function transactionListQuery(where: SQL | undefined, display = true) {
     .innerJoin(financialAccounts, eq(financialAccounts.id, transactions.accountId))
     .leftJoin(toAccounts, eq(toAccounts.id, transactions.toAccountId))
     .leftJoin(authors, eq(authors.id, sql`coalesce(${transactions.updatedBy}, ${transactions.createdBy})`))
+    .leftJoin(recurringRules, and(
+      eq(transactions.status, "planned"),
+      eq(recurringRules.id, transactions.recurringRuleId),
+      eq(recurringRules.householdId, transactions.householdId),
+    ))
+    .leftJoin(creators, eq(creators.id, sql`coalesce(${recurringRules.createdBy}, ${transactions.createdBy}, ${transactions.updatedBy})`))
     .where(where)
 }
 

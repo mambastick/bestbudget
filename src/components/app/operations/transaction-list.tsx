@@ -2,6 +2,7 @@
 
 import { useTranslations, useLocale } from "next-intl"
 import { Repeat } from "lucide-react"
+import { AuthorBadge } from "@/components/app/author-badge"
 import { CategoryIcon } from "@/components/app/category-icon"
 import { Money } from "@/components/app/money"
 import { Badge } from "@/components/ui/badge"
@@ -19,7 +20,6 @@ export type ListRow = OperationRow & {
   categoryColor: string | null
   accountName: string
   toAccountName: string | null
-  authorName: string | null
 }
 
 /** Operations grouped by day, optionally showing the posted net total. */
@@ -75,8 +75,8 @@ export function TransactionItem({ row, today }: { row: ListRow; today: IsoDate }
           </span>
           <span className="block truncate text-xs text-muted-foreground">
             {subtitle}
-            {row.authorName ? ` · ${row.authorName}` : ""}
           </span>
+          <AuthorBadge author={row.author} />
         </span>
       </button>
       <div className="flex flex-col items-end gap-0.5">

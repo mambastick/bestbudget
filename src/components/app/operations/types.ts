@@ -1,9 +1,11 @@
 import type { IsoDate } from "@/lib/dates"
+import type { OperationAuthor } from "@/components/app/author-badge"
 
 export type OperationType = "income" | "expense" | "transfer"
 
 /** The editable shape of a transaction as sent to client components. */
 export interface OperationRow {
+  author?: OperationAuthor | null
   loanId?: string | null
   loanPrincipal?: number
   loanInterest?: number

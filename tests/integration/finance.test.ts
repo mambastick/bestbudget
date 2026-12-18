@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { closeDb, getDb } from "@/db"
-import { transactions } from "@/db/schema"
+import { householdMembers, transactions } from "@/db/schema"
 import { createAccount, createCategory, listAccounts, listCategories, setCategoryArchived, updateCategory } from "@/server/services/catalog"
 import { createRules, ensureMaterialized, listRules, materializeOccurrence, stopRule, updateRule, virtualOccurrences } from "@/server/services/recurring"
 import { actualBalance, getAnalytics, getCalendarMonth, getDashboard } from "@/server/services/reports"
@@ -12,6 +12,7 @@ import {
   listTransactions,
   listPlannedTransactions,
   exportTransactions,
+  getTransaction,
   skipTransaction,
   updateTransaction,
 } from "@/server/services/transactions"
@@ -19,7 +20,7 @@ import { createLoan } from "@/server/services/loans"
 import { createGoal, listGoals } from "@/server/services/goals"
 import { getBudgets } from "@/server/services/budgets"
 import { errorMessage } from "@/i18n/errors"
-import { setupHousehold } from "./helpers"
+import { createUser, setupHousehold } from "./helpers"
 
 // Fixed "today" in Europe/Moscow: 2026-11-01.
 beforeEach(() => {
@@ -37,6 +38,21 @@ async function ruleRows(ruleId: string) {
 }
 
 describe("one-off income and expense", () => {
+  it("shows the creator of each operation in the calendar and the opened operation", async () => {
+    const { ctx, cat, mainAccount, owner } = await setupHousehold()
+    const member = await createUser("Second household member")
+    await getDb().insert(householdMembers).values({ householdId: ctx.householdId, userId: member.id, role: "member" })
+    const base = { amount: 100, accountId: mainAccount, date: "2026-11-01", status: "posted" as const }
+    const expense = { ...base, type: "expense" as const, categoryId: cat("Продукты") }
+    const purchase = await createTransaction({ ...ctx, userId: member.id, role: "member" }, expense)
+    const income = await createTransaction(ctx, { ...base, type: "income", categoryId: cat("Премия") })
+    await updateTransaction(ctx, purchase.id, { ...expense, amount: 200, version: purchase.version })
+    const calendar = await getCalendarMonth(ctx, base.date)
+    expect(calendar.items.find((item) => item.id === purchase.id)?.author).toEqual({ id: member.id, name: member.name })
+    expect(calendar.items.find((item) => item.id === income.id)?.author).toEqual({ id: owner.id, name: owner.name })
+    expect(await getTransaction(ctx, purchase.id)).toMatchObject({ author: { id: member.id, name: member.name } })
+  })
+
   it("updates the actual balance only for posted operations", async () => {
     const { ctx, cat, mainAccount } = await setupHousehold()
     await createTransaction(ctx, { type: "income", amount: rub(150_000), categoryId: cat("Премия"), accountId: mainAccount, date: "2026-11-01", status: "posted" })

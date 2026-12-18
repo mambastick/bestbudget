@@ -1,6 +1,7 @@
 import { screenshot } from "./matrix"
 import { watchAiFeed, expectSingleAiFeed, expectAiFeedHydration } from "./ai-feed"
 import { randomBytes, createHash } from "node:crypto"
+import { readFile } from "node:fs/promises"
 import { expect, test } from "./fixtures"
 import { SETUP_TOKEN, E2E_ENV } from "../playwright.config"
 import { createE2eDb } from "./db"
@@ -87,6 +88,20 @@ for (const locale of ["ru", "en"] as const)
         await expect(proposal.getByRole("checkbox")).toHaveCount(3)
         await expect(proposal).not.toContainText("→")
         await expect(proposal.getByText(/Новый лимит/)).toHaveCount(3)
+        if (locale === "ru" && width === 1280) {
+          await expect(chat.getByRole("button", { name: "Отправить", exact: true })).toBeVisible()
+          await chat.getByRole("button", { name: /Действия.*Помоги настроить бюджеты/ }).click()
+          const [download] = await Promise.all([
+            page.waitForEvent("download"),
+            page.getByRole("menuitem", { name: "Скачать диалог (JSONL)" }).click(),
+          ])
+          expect(download.suggestedFilename()).toMatch(/^bestbudget-chat-.*\.jsonl$/)
+          const rows = (await readFile(await download.path(), "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line))
+          expect(rows).toEqual([
+            { role: "user", content: "Помоги настроить бюджеты" },
+            { role: "assistant", content: expect.any(String) },
+          ])
+        }
         await screenshot(page, `${screenshots}/chat-desktop-ru.png`)
         await page.emulateMedia({ colorScheme: "dark" })
         await page.reload()

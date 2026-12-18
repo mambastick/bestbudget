@@ -155,13 +155,14 @@ describe("loans", () => {
     const goal = await createGoal(f.ctx, { name: "Отпуск", kind: "account", currency: "RUB", targetAmount: 120_000_00, accountId: savings.id, targetDate: addMonths(f.today, 6) })
     const rule = await automateGoal(f.ctx, goal.id, { accountId: f.mainAccount, day: Number(f.today.slice(8)), version: goal.version })
     const future = addMonths(f.today, 4)
+    const author = { id: f.owner.id, name: f.owner.name }
     for (const [date, virtual] of [[f.today, false], [future, true]] as const) {
       const calendar = await getCalendarMonth(f.ctx, date)
       expect(calendar.items.filter((r) => r.date === date && r.loanId === f.loan.id)).toEqual([
-        expect.objectContaining({ amount: 8884_88, loanPrincipal: expect.any(Number), loanInterest: expect.any(Number), virtual }),
+        expect.objectContaining({ amount: 8884_88, loanPrincipal: expect.any(Number), loanInterest: expect.any(Number), virtual, author }),
       ])
       expect(calendar.items.filter((r) => r.date === date && r.recurringRuleId === rule.id)).toEqual([
-        expect.objectContaining({ type: "transfer", amount: rule.amount, virtual }),
+        expect.objectContaining({ type: "transfer", amount: rule.amount, virtual, author }),
       ])
     }
     const projected = await projection(f.ctx, f.today, future, f.today)

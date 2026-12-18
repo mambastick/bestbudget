@@ -17,6 +17,7 @@ import { MoneyInput } from "@/components/app/money-input"
 import { Segmented } from "@/components/app/segmented"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { AuthorBadge } from "@/components/app/author-badge"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -278,6 +279,7 @@ function OperationForm({ mode, onDone }: { mode: OperationDialogMode; onDone: ()
             </DialogDescription>
           ) : null}
         </DialogHeader>
+        {mode.kind === "transaction" && mode.row.author ? <div><AuthorBadge author={mode.row.author} label /></div> : null}
 
         {isOccurrence ? (
           <Segmented

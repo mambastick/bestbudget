@@ -1,4 +1,5 @@
 {
+  "operationAuthor": "Автор: {name}",
   "title": "Операции",
   "description": "Доходы, расходы и переводы",
   "recurring": "Регулярные",

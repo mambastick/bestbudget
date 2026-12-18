@@ -31,6 +31,9 @@ import {
   deleteConversation,
 } from "@/server/ai/conversations"
 import { chatResponse } from "@/server/ai/chat"
+import { GET as exportChat } from "@/app/api/ai/conversations/[id]/export/route"
+import * as session from "@/server/session"
+import { AppError } from "@/server/errors"
 import { applyProposal, createProposal, listProposals } from "@/server/ai/proposals"
 import { buildTools, toolRegistry } from "@/server/ai/tools"
 import { setBudget } from "@/server/services/budgets"
@@ -84,6 +87,91 @@ async function pending(fixture: Awaited<ReturnType<typeof enabled>>, items?: { t
   return (await db.select().from(aiProposals).where(eq(aiProposals.id, proposal.proposalId)))[0]!
 }
 describe("AI foundation", () => {
+  it("continues a long stored conversation, retains recent text and keeps full tool history in storage", async () => {
+    const f = await enabled()
+    const toolOutput = "archived tool payload ".repeat(1000)
+    const earliest = "distant exchange ".repeat(900)
+    const history = [
+      ...Array.from({ length: 4 }, (_, index) => [
+        { role: "user" as const, parts: [{ type: "text" as const, text: `Previous question ${index + 1}` }] },
+        { role: "assistant" as const, parts: [{ type: "text" as const, text: earliest }] },
+      ]).flat(),
+      { role: "user" as const, parts: [{ type: "text" as const, text: "Recent question" }] },
+      { role: "assistant" as const, parts: [
+        { type: "tool-get_overview" as const, toolCallId: "old-tool", state: "output-available" as const, input: {}, output: toolOutput },
+        { type: "text" as const, text: "Recent answer" },
+      ] },
+    ]
+    await db.insert(aiMessages).values(history.map((message, index) => ({
+      ...message, id: randomUUID(), conversationId: f.conversation.id, householdId: f.ctx.householdId,
+      createdAt: new Date(Date.now() - history.length + index),
+    })))
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: simulateReadableStream({ chunks: [
+          { type: "stream-start", warnings: [] },
+          { type: "text-start", id: "answer" },
+          { type: "text-delta", id: "answer", delta: "Continuing the discussion" },
+          { type: "text-end", id: "answer" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: {
+            inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 50, text: 50, reasoning: 0 },
+          } },
+        ] }),
+      }),
+    })
+    vi.spyOn(providers, "languageModel").mockResolvedValue(model)
+
+    const response = await chatResponse(f.ctx, {
+      id: f.conversation.id,
+      message: { id: randomUUID(), role: "user", parts: [{ type: "text", text: "Follow up on the recent answer" }] },
+    })
+    expect(await response.text()).toContain("Continuing the discussion")
+    expect(model.doStreamCalls).toHaveLength(1)
+    const prompt = JSON.stringify(model.doStreamCalls[0]!.prompt)
+    expect(prompt).toContain("Recent question")
+    expect(prompt).toContain("Recent answer")
+    expect(prompt).toContain("Follow up on the recent answer")
+    expect(prompt).not.toContain("archived tool payload")
+    expect(prompt.match(/distant exchange/g)?.length ?? 0).toBeLessThan(4 * 900)
+    const saved = await conversationMessages(f.ctx, f.conversation.id)
+    expect(saved).toHaveLength(history.length + 2)
+    expect(saved[history.length - 1]!.parts[0]).toMatchObject({ output: toolOutput })
+    const [usage] = await db.select().from(aiUsage).where(eq(aiUsage.householdId, f.ctx.householdId))
+    expect(usage).toMatchObject({ errorCode: null, reservedTokens: 0 })
+  })
+
+  it("exports only the author's persisted conversation text as private newline-delimited JSON", async () => {
+    const f = await enabled()
+    const member = await createUser("Another chat user")
+    await db.insert(householdMembers).values({ householdId: f.ctx.householdId, userId: member.id, role: "member" })
+    await db.insert(aiMessages).values([
+      { role: "user", parts: [{ type: "text", text: "Расходы\nза месяц" }] },
+      { role: "assistant", parts: [
+        { type: "tool-get_overview", toolCallId: "private-call", state: "output-available", input: {}, output: { privateData: "do not export" } },
+        { type: "text", text: "Ответ" },
+      ] },
+      { role: "assistant", parts: [] },
+    ].map((message, index) => ({
+      ...message, id: randomUUID(), conversationId: f.conversation.id, householdId: f.ctx.householdId,
+      createdAt: new Date(Date.now() + index),
+    })) as (typeof aiMessages.$inferInsert)[])
+    const author = vi.spyOn(session, "actionHousehold").mockResolvedValue(f.ctx)
+    const request = () => exportChat(new Request("https://test.invalid/export"), { params: Promise.resolve({ id: f.conversation.id }) })
+    const exported = await request()
+    expect(exported.status).toBe(200)
+    expect(exported.headers.get("content-disposition")).toContain(".jsonl")
+    expect(exported.headers.get("cache-control")).toContain("no-store")
+    expect((await exported.text()).trimEnd().split("\n").map((line) => JSON.parse(line))).toEqual([
+      { role: "user", content: "Расходы\nза месяц" },
+      { role: "assistant", content: "Ответ" },
+    ])
+    author.mockResolvedValue({ ...f.ctx, userId: member.id, role: "member" })
+    expect((await request()).status).toBe(404)
+    author.mockRejectedValue(new AppError("session.expired", {}, "unauthorized"))
+    expect((await request()).status).toBe(401)
+  })
+
   it("SDK mock calls read and propose without financial mutations, persists UI parts and usage", async () => {
     const f = await enabled()
     const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("NetworkForbidden"))
