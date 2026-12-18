@@ -1,6 +1,6 @@
 import "server-only"
 import { randomUUID } from "node:crypto"
-import { and, eq } from "drizzle-orm"
+import { and, eq, inArray } from "drizzle-orm"
 import { z } from "zod"
 import { getDb, withDb } from "@/db"
 import { aiConversations, aiHouseholdSettings, aiProposals, householdMembers, households, aiSettings } from "@/db/schema"
@@ -62,6 +62,7 @@ export async function createProposal(
     const handler = proposalHandlers.get(item.type)
     if (!handler) throw new AppError("ai.invalidProposal")
     if (item.type === "transaction.recategorize" && view.dataLevel !== "detailed") throw forbidden()
+    if (["transaction.create", "loan.update"].includes(item.type) && conversation.kind !== "chat") throw forbidden()
     const input = handler.schema.parse(item.input)
     const data = input as Record<string, unknown>
     const target =
@@ -172,9 +173,32 @@ export async function listProposals(ctx: HouseholdCtx, conversationId: string) {
     .where(and(eq(aiProposals.householdId, ctx.householdId), eq(aiProposals.conversationId, conversationId)))
 }
 export async function applyProposal(ctx: HouseholdCtx, proposalId: string, itemIds: string[]) {
+  return applyApprovedProposal(ctx, proposalId, { itemIds: z.array(z.uuid()).min(1).max(20).parse(itemIds) })
+}
+
+type AutomaticApproval = { messageId: string; busyUntil: Date; signal?: AbortSignal }
+
+export function applyNewChatProposal(ctx: HouseholdCtx, proposalId: string, automatic: AutomaticApproval) {
+  return applyApprovedProposal(ctx, proposalId, { automatic })
+}
+
+function automaticActionKey(item: ProposalItem) {
+  if (item.type === "transaction.create") {
+    const { title: _title, description: _description, ...operation } = item.after
+    return fingerprint([item.type, operation])
+  }
+  return fingerprint([item.type, item.input])
+}
+
+async function applyApprovedProposal(
+  ctx: HouseholdCtx,
+  proposalId: string,
+  approval: { itemIds: string[]; automatic?: never } | { automatic: AutomaticApproval; itemIds?: never },
+): Promise<{ applied: number; reason?: "confirmation_required" | "already_applied" }> {
   z.uuid().parse(proposalId)
-  const ids = z.array(z.uuid()).min(1).max(20).parse(itemIds)
-  if (new Set(ids).size !== ids.length) throw new AppError("ai.invalidProposal")
+  const { automatic, itemIds } = approval
+  if (itemIds && new Set(itemIds).size !== itemIds.length) throw new AppError("ai.invalidProposal")
+  if (automatic?.signal?.aborted) return { applied: 0, reason: "confirmation_required" }
   await requireAi(ctx)
   return getDb().transaction(async (db) =>
     withDb(db, async () => {
@@ -199,11 +223,17 @@ export async function applyProposal(ctx: HouseholdCtx, proposalId: string, itemI
         .where(and(eq(aiProposals.id, proposalId), eq(aiProposals.householdId, ctx.householdId)))
         .for("update")
       if (!proposal) throw notFound()
-      const [conversation] = await db
+      const conversationQuery = db
         .select()
         .from(aiConversations)
         .where(and(eq(aiConversations.id, proposal.conversationId), eq(aiConversations.householdId, ctx.householdId)))
+      const [conversation] = await (automatic ? conversationQuery.for("update") : conversationQuery)
       if (!conversation || (conversation.kind !== "review" && conversation.userId !== ctx.userId)) throw notFound()
+      if (automatic && (
+        conversation.kind !== "chat" || !conversation.autoApply || proposal.messageId !== automatic.messageId ||
+        conversation.busyUntil?.getTime() !== automatic.busyUntil.getTime() || automatic.busyUntil <= new Date()
+      )) return { applied: 0, reason: "confirmation_required" }
+      const ids = itemIds ?? proposal.items.filter((item) => !item.result).map((item) => item.id)
       if (conversation.kind === "review")
         await assertReviewProposalCurrent(
           fresh,
@@ -217,6 +247,20 @@ export async function applyProposal(ctx: HouseholdCtx, proposalId: string, itemI
       if (!["pending", "partially_applied", "applied"].includes(proposal.status)) throw new AppError("ai.proposalClosed")
       const selected = proposal.items.filter((item) => ids.includes(item.id))
       if (selected.length !== ids.length) throw new AppError("ai.invalidProposal")
+      if (automatic) {
+        const committed = await db.select({ items: aiProposals.items }).from(aiProposals).where(and(
+          eq(aiProposals.householdId, ctx.householdId),
+          eq(aiProposals.conversationId, proposal.conversationId),
+          eq(aiProposals.messageId, automatic.messageId),
+          eq(aiProposals.autoApplied, true),
+        ))
+        const keys = new Set(committed.flatMap(({ items }) => items.filter((item) => item.result).map(automaticActionKey)))
+        for (const item of selected) {
+          const key = automaticActionKey(item)
+          if (keys.has(key)) return { applied: 0, reason: "already_applied" }
+          keys.add(key)
+        }
+      }
       for (const item of selected) {
         if (item.dependsOn?.some((id) => !proposal.items.find((dependency) => dependency.id === id)?.result && !ids.includes(id)))
           throw new AppError("ai.invalidProposal")
@@ -229,6 +273,7 @@ export async function applyProposal(ctx: HouseholdCtx, proposalId: string, itemI
       }
       const unapplied = selected.filter((item) => !item.result)
       if (!unapplied.length) return { applied: 0 }
+      if (automatic?.signal?.aborted) return { applied: 0, reason: "confirmation_required" }
       await withAiAudit(proposalId, async () => {
         for (const item of selected) {
           if (!item.result)
@@ -239,10 +284,11 @@ export async function applyProposal(ctx: HouseholdCtx, proposalId: string, itemI
               proposal.items.filter((dependency) => item.dependsOn?.includes(dependency.id)),
             )
         }
+        if (automatic?.signal?.aborted) throw new AppError("ai.proposalClosed")
         const status = proposal.items.every((item) => item.result) ? "applied" : "partially_applied"
         await db
           .update(aiProposals)
-          .set({ items: proposal.items, status, appliedBy: ctx.userId, appliedAt: new Date() })
+          .set({ items: proposal.items, status, appliedBy: ctx.userId, appliedAt: new Date(), autoApplied: Boolean(automatic) })
           .where(eq(aiProposals.id, proposalId))
         await audit(
           {
@@ -251,7 +297,7 @@ export async function applyProposal(ctx: HouseholdCtx, proposalId: string, itemI
             entityId: proposalId,
             householdId: ctx.householdId,
             actorId: ctx.userId,
-            meta: { itemIds: ids },
+            meta: { itemIds: ids, ...(automatic ? { automatic: true } : {}) },
           },
           db,
         )
@@ -281,8 +327,14 @@ export async function dismissProposal(ctx: HouseholdCtx, id: string) {
       ),
     )
   if (!proposal) throw notFound()
-  await getDb()
+  const [closed] = await getDb()
     .update(aiProposals)
     .set({ status: "dismissed" })
-    .where(and(eq(aiProposals.id, id), eq(aiProposals.householdId, ctx.householdId)))
+    .where(and(eq(aiProposals.id, id), eq(aiProposals.householdId, ctx.householdId), inArray(aiProposals.status, ["pending", "partially_applied"])))
+    .returning({ id: aiProposals.id })
+  if (!closed) {
+    const [current] = await getDb().select({ status: aiProposals.status }).from(aiProposals)
+      .where(and(eq(aiProposals.id, id), eq(aiProposals.householdId, ctx.householdId)))
+    if (current?.status !== "dismissed") throw new AppError("ai.proposalClosed")
+  }
 }

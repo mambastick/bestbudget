@@ -17,6 +17,7 @@ import {
   householdMembers,
   financialAccounts,
   households,
+  transactions,
   users,
 } from "@/db/schema"
 import { setupHousehold, createUser } from "./helpers"
@@ -29,20 +30,22 @@ import {
   createConversation,
   conversationMessages,
   deleteConversation,
+  setConversationAutoApply,
 } from "@/server/ai/conversations"
 import { chatResponse } from "@/server/ai/chat"
 import { GET as exportChat } from "@/app/api/ai/conversations/[id]/export/route"
 import * as session from "@/server/session"
 import { AppError } from "@/server/errors"
-import { applyProposal, createProposal, listProposals } from "@/server/ai/proposals"
+import { applyProposal, createProposal, dismissProposal, listProposals } from "@/server/ai/proposals"
 import { buildTools, toolRegistry } from "@/server/ai/tools"
 import { setBudget } from "@/server/services/budgets"
 import { createRules } from "@/server/services/recurring"
 import { proposalCurrency } from "@/domain/ai/description"
 import { createAccount, updateAccount, updateCategory, listCategories } from "@/server/services/catalog"
-import { todayIn } from "@/lib/dates"
+import { addDays, addMonths, todayIn } from "@/lib/dates"
 import { createTransaction } from "@/server/services/transactions"
 import { createGoal } from "@/server/services/goals"
+import { createLoan, getLoan, updateLoan } from "@/server/services/loans"
 import { AI_TURN_RESERVATION } from "@/domain/ai/types"
 
 const db = getDb()
@@ -87,6 +90,159 @@ async function pending(fixture: Awaited<ReturnType<typeof enabled>>, items?: { t
   return (await db.select().from(aiProposals).where(eq(aiProposals.id, proposal.proposalId)))[0]!
 }
 describe("AI foundation", () => {
+  it("applies only new actions with both chat and turn opt-in and falls back to confirmation when switched off", async () => {
+    const f = await enabled()
+    const id = f.conversation.id
+    const ask = {
+      id, autoApply: true,
+      message: { id: randomUUID(), role: "user" as const, parts: [{ type: "text" as const, text: "Запиши расход" }] },
+    }
+    expect(f.conversation.autoApply).toBe(false)
+    const manual = await beginTurn(f.ctx, ask)
+    expect(manual.autoApply).toBe(false)
+    await finishTurn(f.ctx, manual, undefined, 0, 0, 0, null)
+    await setConversationAutoApply(f.ctx, { id, enabled: true })
+    expect((await createConversation(f.ctx)).autoApply).toBe(false)
+    const other = await setupHousehold("AI other")
+    await expect(setConversationAutoApply(other.ctx, { id, enabled: false })).rejects.toBeInstanceOf(AppError)
+
+    const request = { ...ask, message: { ...ask.message, id: randomUUID() } }
+    const turn = await beginTurn(f.ctx, request)
+    expect(turn.autoApply).toBe(true)
+    const tools = await buildTools({ ctx: f.ctx, conversationId: id, messageId: turn.messageId }, turn.busyUntil)
+    const operation = {
+      type: "expense", title: "Шина", amount: 10000, currency: "RUB", date: todayIn(f.ctx.timezone),
+      accountId: f.mainAccount, categoryId: f.cat("Автомобиль"), status: "posted",
+    }
+    const execute = (input: typeof operation) =>
+      tools.propose_operation!.execute!(input, { toolCallId: randomUUID(), messages: [], context: undefined })
+    expect(await execute(operation)).toMatchObject({ status: "applied", applied: 1 })
+    expect(await execute({ ...operation, title: "Ремонт шины" })).toMatchObject({ status: "pending" })
+    await setConversationAutoApply(f.ctx, { id, enabled: false })
+    expect(await execute({ ...operation, amount: 20000 })).toMatchObject({ status: "pending" })
+    const rows = await db.select().from(transactions).where(eq(transactions.householdId, f.ctx.householdId))
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ title: "Шина", amount: 10000, createdBy: f.ctx.userId })
+    const proposals = await listProposals(f.ctx, id)
+    expect(proposals.filter((proposal) => proposal.autoApplied)).toHaveLength(1)
+    expect(proposals.find((proposal) => proposal.autoApplied)).toMatchObject({ status: "applied", appliedBy: f.ctx.userId })
+    await finishTurn(f.ctx, turn, undefined, 0, 0, 0, "provider_error")
+
+    await setConversationAutoApply(f.ctx, { id, enabled: true })
+    const retry = await beginTurn(f.ctx, request)
+    expect(retry.autoApply).toBe(false)
+    await finishTurn(f.ctx, retry, undefined, 0, 0, 0, null)
+    const staleTab = await beginTurn(f.ctx, {
+      ...ask, autoApply: false, message: { ...ask.message, id: randomUUID() },
+    })
+    expect(staleTab.autoApply).toBe(false)
+    await finishTurn(f.ctx, staleTab, undefined, 0, 0, 0, null)
+  })
+
+  it("edits the requested category field without changing the icon or color", async () => {
+    const f = await enabled()
+    const categoryId = f.cat("Автомобиль")
+    const [before] = await db.select().from(categories).where(eq(categories.id, categoryId))
+    const messageId = randomUUID()
+    await db.insert(aiMessages).values({ id: messageId, householdId: f.ctx.householdId, conversationId: f.conversation.id, role: "assistant", parts: [] })
+    const draft = await createProposal(f.ctx, f.conversation.id, messageId, {
+      title: "Уточнить категорию",
+      items: [{ type: "category.update", input: { id: categoryId, changes: { name: "Машина" } } }],
+    })
+    const [proposal] = await db.select().from(aiProposals).where(eq(aiProposals.id, draft.proposalId!))
+    expect((await listCategories(f.ctx)).find((category) => category.id === categoryId)?.name).toBe(before?.name)
+    await applyProposal(f.ctx, proposal!.id, [proposal!.items[0]!.id])
+    expect((await listCategories(f.ctx)).find((category) => category.id === categoryId)).toMatchObject({
+      name: "Машина", icon: before?.icon, color: before?.color,
+    })
+  })
+
+  it("previews a partial loan edit, confirms it once and rejects stale edits", async () => {
+    const f = await enabled()
+    const today = todayIn(f.ctx.timezone)
+    const loan = await createLoan(f.ctx, {
+      name: "Ипотека", lender: "Банк", kind: "mortgage", principal: 20_000_000, trackingBalance: 10_000_000,
+      annualRate: "12", trackingDate: addDays(today, -1), startDate: addMonths(today, -8),
+      firstPaymentDate: today, termMonths: 12, paymentDay: Number(today.slice(8)),
+      scheduleType: "annuity", interestMethod: "monthly", paymentAccountId: f.mainAccount,
+    })
+    const offer = async (lender: string, annualRate: string) => {
+      const messageId = randomUUID()
+      await db.insert(aiMessages).values({ id: messageId, householdId: f.ctx.householdId, conversationId: f.conversation.id, role: "assistant", parts: [] })
+      const draft = await toolRegistry.get("propose_loan_edit")!.execute({
+        title: "Обновление ипотеки",
+        items: [{ type: "loan.update", input: { id: loan.id, changes: { lender, terms: { annualRate } } } }],
+      }, { ctx: f.ctx, conversationId: f.conversation.id, messageId }) as { proposalId: string }
+      const [proposal] = await db.select().from(aiProposals).where(eq(aiProposals.id, draft.proposalId))
+      return proposal!
+    }
+    const change = await offer("Новый банк", "10")
+    const [item] = change.items
+    expect(item?.before).toMatchObject({ lender: "Банк", annualRate: 12, nextPaymentDate: today })
+    expect(item?.after).toMatchObject({ lender: "Новый банк", annualRate: 10, nextPaymentDate: today })
+    expect(Number(item?.after.futureInterest)).toBeLessThan(Number(item?.before?.futureInterest))
+    expect((await getLoan(f.ctx, loan.id)).loan).toMatchObject({ lender: "Банк", version: loan.version })
+    expect(await applyProposal(f.ctx, change.id, [item!.id])).toEqual({ applied: 1 })
+    const applied = await getLoan(f.ctx, loan.id)
+    expect(applied.loan).toMatchObject({ lender: "Новый банк", version: loan.version + 1, paymentAccountId: f.mainAccount })
+    expect(Number(applied.terms.annualRate)).toBe(10)
+    expect(applied.posted).toHaveLength(0)
+
+    const stale = await offer("Старый черновик", "9")
+    await updateLoan(f.ctx, loan.id, applied.loan.version, {
+      name: applied.name, lender: "Правка пользователя", kind: loan.kind, principal: loan.principal,
+      startDate: loan.startDate, paymentAccountId: loan.paymentAccountId,
+    })
+    await expect(applyProposal(f.ctx, stale.id, [stale.items[0]!.id])).rejects.toMatchObject({ code: "conflict" })
+    expect((await getLoan(f.ctx, loan.id)).loan.lender).toBe("Правка пользователя")
+  })
+
+  it("offers a one-off expense for confirmation and permits its corrected replacement to be posted once", async () => {
+    const f = await enabled()
+    const tool = toolRegistry.get("propose_operation")!
+    const openDraft = async (amount: number) => {
+      const messageId = randomUUID()
+      await db.insert(aiMessages).values({
+        id: messageId, householdId: f.ctx.householdId, conversationId: f.conversation.id, role: "assistant", parts: [],
+      })
+      return await tool.execute({
+        type: "expense", amount, currency: "RUB", date: todayIn(f.ctx.timezone), status: "posted",
+        title: "Ремонт шины", categoryId: f.cat("Автомобиль"),
+      }, { ctx: f.ctx, conversationId: f.conversation.id, messageId }) as { proposalId: string; status: string }
+    }
+    const listOperations = () => db.select().from(transactions).where(eq(transactions.householdId, f.ctx.householdId))
+    const first = await openDraft(300_000)
+    expect(first.status).toBe("pending")
+    expect(await listOperations()).toHaveLength(0)
+    const [draft] = await db.select().from(aiProposals).where(eq(aiProposals.id, first.proposalId))
+    expect(draft?.items[0]?.after).toMatchObject({ amount: 300_000, currency: "RUB", accountId: f.mainAccount })
+    await dismissProposal(f.ctx, first.proposalId)
+    await expect(applyProposal(f.ctx, first.proposalId, [draft!.items[0]!.id])).rejects.toMatchObject({ messageKey: "ai.proposalClosed" })
+
+    const corrected = await openDraft(280_000)
+    const [proposal] = await db.select().from(aiProposals).where(eq(aiProposals.id, corrected.proposalId))
+    expect(await listOperations()).toHaveLength(0)
+    const itemIds = [proposal!.items[0]!.id]
+    expect(await applyProposal(f.ctx, corrected.proposalId, itemIds)).toEqual({ applied: 1 })
+    expect(await applyProposal(f.ctx, corrected.proposalId, itemIds)).toEqual({ applied: 0 })
+    await expect(dismissProposal(f.ctx, corrected.proposalId)).rejects.toMatchObject({ messageKey: "ai.proposalClosed" })
+    const rows = await listOperations()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ amount: 280_000, title: "Ремонт шины", status: "posted", createdBy: f.owner.id })
+    const [audited] = await db.select().from(auditLogs).where(and(eq(auditLogs.entityId, rows[0]!.id), eq(auditLogs.action, "transaction.create")))
+    expect(audited?.meta).toMatchObject({ source: "ai", proposalId: corrected.proposalId })
+  })
+
+  it("rejects a transaction draft when the supplied currency differs from the account currency", async () => {
+    const f = await enabled()
+    const messageId = randomUUID()
+    const context = { ctx: f.ctx, conversationId: f.conversation.id, messageId }
+    await expect(toolRegistry.get("propose_operation")!.execute({
+      type: "expense", amount: 300_000, currency: "EUR", accountId: f.mainAccount,
+      date: todayIn(f.ctx.timezone), status: "posted", categoryId: f.cat("Автомобиль"), title: "Tire repair",
+    }, context)).rejects.toMatchObject({ messageKey: "ai.operationCurrency" })
+  })
+
   it("continues a long stored conversation, retains recent text and keeps full tool history in storage", async () => {
     const f = await enabled()
     const toolOutput = "archived tool payload ".repeat(1000)

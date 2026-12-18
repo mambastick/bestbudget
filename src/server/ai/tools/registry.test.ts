@@ -22,6 +22,8 @@ describe("AI schemas", () => {
         "propose_recurring",
         "propose_categories",
         "propose_goal",
+        "propose_operation",
+        "propose_loan_edit",
         "propose_recategorize",
         "propose_account",
         "get_interview_context",
@@ -33,6 +35,7 @@ describe("AI schemas", () => {
       expect.arrayContaining([
         "budget.set",
         "category.create",
+        "category.update",
         "category.rename",
         "category.archive",
         "account.create",
@@ -42,6 +45,8 @@ describe("AI schemas", () => {
         "goal.create",
         "goal.update",
         "goal.automate",
+        "loan.update",
+        "transaction.create",
         "transaction.recategorize",
         "import.rule",
         "recurring.planned",
@@ -51,6 +56,8 @@ describe("AI schemas", () => {
     )
     expect(toolRegistry.get("get_review_period")?.conversationKinds).toEqual(["review"])
     expect(toolRegistry.get("submit_budget_review")?.conversationKinds).toEqual(["review"])
+    expect(toolRegistry.get("propose_operation")?.conversationKinds).toEqual(["chat"])
+    expect(toolRegistry.get("propose_loan_edit")?.conversationKinds).toEqual(["chat"])
     expect(toolRegistry.get("get_spending")!.inputSchema.safeParse({ from: "2020-01-01", to: "2026-01-01" }).success).toBe(false)
     expect(toolRegistry.get("get_forecast")!.inputSchema.safeParse({ days: 367 }).success).toBe(false)
     expect(

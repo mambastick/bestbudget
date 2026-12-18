@@ -325,6 +325,8 @@
     "monthlyLimit": "Monthly token limit reached or insufficient allowance for a request.",
     "rateLimit": "Too many requests. Retry in a minute.",
     "busy": "A response is still being prepared. Wait for it to finish.",
+    "operationAccountRequired": "Choose an account in the transaction currency.",
+    "operationCurrency": "The transaction currency must match the selected account currency.",
     "contextLimit": "This request has too much context. Narrow your question or split it into several messages.",
     "providerError": "The provider did not respond. Retry your request.",
     "reviewDailyLimit": "This household has already used two manual reviews today. Try again tomorrow in the household time zone."
